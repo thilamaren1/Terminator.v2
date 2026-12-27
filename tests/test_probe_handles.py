@@ -19,6 +19,11 @@ from backend.tools.browser import BrowserSession
         ),
         (
             "x",
+            '<nav><a aria-label="Profile" href="/suizues">Profile</a></nav>',
+            "@suizues",
+        ),
+        (
+            "x",
             '<button data-testid="SideNav_AccountSwitcher_Button"><span>Zues</span><span>@suizues</span></button>',
             "@suizues",
         ),

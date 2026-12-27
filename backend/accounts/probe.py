@@ -42,11 +42,13 @@ _EXPLICIT_HANDLE_JS = r"""
   }
   // X logged-in owner profile nav link or account switcher button.
   if (platform === 'x') {
-    const profileLink = document.querySelector('a[data-testid="AppTabBar_Profile_Link"][href]');
+    const profileLink = document.querySelector(
+      'a[data-testid="AppTabBar_Profile_Link"][href], nav a[aria-label="Profile"][href], header a[aria-label="Profile"][href], a[aria-label="Profile"][href]'
+    );
     if (profileLink) {
       const href = profileLink.getAttribute('href') || '';
-      const seg = href.replace(/^\/+/, '').split('/')[0];
-      if (seg && !['home', 'explore', 'notifications', 'messages', 'settings', 'i'].includes(seg)) {
+      const seg = href.replace(/^https?:\/\/(?:www\.)?(?:x|twitter)\.com/i, '').replace(/^\/+/, '').split('/')[0];
+      if (seg && !['home', 'explore', 'notifications', 'messages', 'settings', 'i', 'compose', 'search'].includes(seg.toLowerCase())) {
         return '@' + seg;
       }
     }
@@ -179,7 +181,9 @@ async def run_health_probe(platform: str, storage_state: dict[str, Any]) -> Heal
             if spec.key == "x":
                 try:
                     await page.locator(
-                        'a[data-testid="AppTabBar_Profile_Link"][href], [data-testid="SideNav_AccountSwitcher_Button"]'
+                        'a[data-testid="AppTabBar_Profile_Link"][href], '
+                        'nav a[aria-label="Profile"][href], '
+                        '[data-testid="SideNav_AccountSwitcher_Button"]'
                     ).first.wait_for(state="attached", timeout=4000)
                 except Exception:
                     pass

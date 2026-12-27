@@ -9,6 +9,8 @@ import json
 import os
 import re
 import secrets
+import time
+from collections import Counter
 from pathlib import Path
 from typing import Any, Literal
 
@@ -36,7 +38,7 @@ from backend.agents.fake_agent import FakeGotoObserveAgent
 from backend.agents.instrumented_tools import InstrumentedToolSurface, StepBudgetExceededError
 from backend.agents.verifier import verify_targets
 from backend.db.crypto import EncryptionKeyError
-from backend.db.models import FrameworkName, RunRecord, utc_now
+from backend.db.models import FrameworkName, RunMessageRecord, RunRecord, utc_now
 from backend.db.repository import RunRepository, create_repository_from_env
 from backend.tools.browser import BrowserSession, DEFAULT_BROWSER_CONFIG
 from backend.tools.gating import canonicalize_item_url
@@ -225,6 +227,89 @@ def _build_continuation_checkpoint(
     return "Continue this ongoing run using the checkpoint below.\n" + "\n".join(lines)
 
 
+def _build_run_totals(
+    steps: list[Any],
+    prior_totals: dict[str, Any] | None,
+    *,
+    human_approval_wait_ms: int,
+    segment_wall_ms: int,
+    is_continuation: bool,
+    result: Any | None = None,
+) -> dict[str, Any]:
+    """Build cumulative run totals across continue segments without hiding missing tokens."""
+    prior = prior_totals or {}
+    tool_counts = dict(Counter(s.tool for s in steps))
+    prev_human_ms = int(prior.get("human_approval_wait_ms") or 0)
+    total_human_ms = prev_human_ms + max(0, int(human_approval_wait_ms))
+    prev_wall_ms = int(prior.get("wall_ms") or 0)
+    total_wall_ms = prev_wall_ms + max(0, int(segment_wall_ms))
+    resume_count = int(prior.get("resume_count") or 0) + (1 if is_continuation else 0)
+
+    prev_tin = prior.get("tokens_in")
+    prev_tout = prior.get("tokens_out")
+    prev_calls = prior.get("model_calls")
+    tokens_partial = bool(prior.get("tokens_partial", False))
+
+    tokens_in: int | None
+    tokens_out: int | None
+    model_calls: int | None
+
+    if result is not None:
+        seg_tin = result.tokens_in
+        seg_tout = result.tokens_out
+        seg_calls = result.model_calls
+
+        if seg_tin is None:
+            tokens_in = prev_tin if isinstance(prev_tin, int) else None
+            tokens_partial = True
+        elif isinstance(prev_tin, int):
+            tokens_in = prev_tin + seg_tin
+        elif is_continuation:
+            tokens_in = seg_tin
+            tokens_partial = True
+        else:
+            tokens_in = seg_tin
+
+        if seg_tout is None:
+            tokens_out = prev_tout if isinstance(prev_tout, int) else None
+            tokens_partial = True
+        elif isinstance(prev_tout, int):
+            tokens_out = prev_tout + seg_tout
+        elif is_continuation:
+            tokens_out = seg_tout
+            tokens_partial = True
+        else:
+            tokens_out = seg_tout
+
+        if isinstance(seg_calls, int) and isinstance(prev_calls, int):
+            model_calls = prev_calls + seg_calls
+        elif isinstance(seg_calls, int):
+            model_calls = seg_calls
+        else:
+            model_calls = prev_calls if isinstance(prev_calls, int) else None
+    else:
+        tokens_in = prev_tin if isinstance(prev_tin, int) else None
+        tokens_out = prev_tout if isinstance(prev_tout, int) else None
+        model_calls = prev_calls if isinstance(prev_calls, int) else None
+        tokens_partial = True
+
+    return {
+        "steps": len(steps),
+        "tool_calls": len(steps),
+        "errors": sum(1 for s in steps if s.outcome == "error"),
+        "latency_ms": sum(s.latency_ms for s in steps),
+        "tool_counts": tool_counts,
+        "tokens_in": tokens_in,
+        "tokens_out": tokens_out,
+        "tokens_partial": tokens_partial,
+        "model_calls": model_calls,
+        "resume_count": resume_count,
+        "wall_ms": total_wall_ms,
+        "human_approval_wait_ms": total_human_ms,
+        "agent_wall_ms": max(0, total_wall_ms - total_human_ms),
+    }
+
+
 def create_app(
     *,
     repo: RunRepository | None = None,
@@ -367,7 +452,30 @@ def create_app(
         runs = [r.model_dump(mode="json") for r in store.list_runs()]
         return {"runs": runs, "storage_backend": store.backend_name}
 
+    def _record_message(run_id: str, role: str, text: str, timestamp: Any | None = None) -> dict[str, Any]:
+        ts_dt = timestamp if hasattr(timestamp, "isoformat") else utc_now()
+        msg = {"role": role, "text": text, "timestamp": ts_dt.isoformat()}
+        run_messages.setdefault(run_id, []).append(msg)
+        try:
+            store.append_message(
+                RunMessageRecord(
+                    run_id=run_id,
+                    role=role,  # type: ignore[arg-type]
+                    text=text,
+                    created_at=ts_dt,
+                )
+            )
+        except Exception:
+            pass
+        return msg
+
     def _get_run_messages(run: RunRecord) -> list[dict[str, Any]]:
+        persisted = store.list_messages(run.id)
+        if persisted:
+            return [
+                {"role": m.role, "text": m.text, "timestamp": m.created_at.isoformat()}
+                for m in persisted
+            ]
         msgs = run_messages.get(run.id)
         if msgs:
             return msgs
@@ -479,10 +587,12 @@ def create_app(
             if to_hydrate:
                 gate.hydrate_approved_targets(to_hydrate)
         run_gates[run_id] = gate
+        prior_run_snapshot = store.get_run(run_id)
+        prior_totals = dict(prior_run_snapshot.totals) if prior_run_snapshot else {}
+        seg_started = time.perf_counter()
 
         async def emit_message(text: str, *, role: str = "assistant") -> None:
-            msg = {"role": role, "text": text, "timestamp": utc_now().isoformat()}
-            run_messages.setdefault(run_id, []).append(msg)
+            msg = _record_message(run_id, role, text)
             await bus.publish(run_id, "message", msg)
 
         session: BrowserSession | None = None
@@ -496,12 +606,13 @@ def create_app(
 
         async def _finalize_stopped() -> None:
             steps = store.list_steps(run_id)
-            totals = {
-                "steps": len(steps),
-                "tool_calls": len(steps),
-                "errors": sum(1 for s in steps if s.outcome == "error"),
-                "latency_ms": sum(s.latency_ms for s in steps),
-            }
+            totals = _build_run_totals(
+                steps,
+                prior_totals,
+                human_approval_wait_ms=gate.human_approval_wait_ms,
+                segment_wall_ms=int((time.perf_counter() - seg_started) * 1000),
+                is_continuation=resume_existing_approvals,
+            )
             stopped = store.update_run_status(
                 run_id,
                 "stopped",
@@ -583,14 +694,14 @@ def create_app(
                 store.increment_account_daily_actions(platform, gate.granted_count)
 
             steps = store.list_steps(run_id)
-            totals = {
-                "steps": len(steps),
-                "tool_calls": len(steps),
-                "errors": sum(1 for s in steps if s.outcome == "error"),
-                "tokens_in": result.tokens_in,
-                "tokens_out": result.tokens_out,
-                "latency_ms": sum(s.latency_ms for s in steps),
-            }
+            totals = _build_run_totals(
+                steps,
+                prior_totals,
+                human_approval_wait_ms=gate.human_approval_wait_ms,
+                segment_wall_ms=int((time.perf_counter() - seg_started) * 1000),
+                is_continuation=resume_existing_approvals,
+                result=result,
+            )
             for res_rec in store.list_results(run_id):
                 await bus.publish(run_id, "result", res_rec.model_dump(mode="json"))
             done = store.update_run_status(run_id, "completed", finished_at=utc_now(), totals=totals)
@@ -605,12 +716,13 @@ def create_app(
             await asyncio.shield(_finalize_stopped())
         except asyncio.TimeoutError:
             steps = store.list_steps(run_id)
-            totals = {
-                "steps": len(steps),
-                "tool_calls": len(steps),
-                "errors": sum(1 for s in steps if s.outcome == "error"),
-                "latency_ms": sum(s.latency_ms for s in steps),
-            }
+            totals = _build_run_totals(
+                steps,
+                prior_totals,
+                human_approval_wait_ms=gate.human_approval_wait_ms,
+                segment_wall_ms=int((time.perf_counter() - seg_started) * 1000),
+                is_continuation=resume_existing_approvals,
+            )
             msg = f"Run timed out after {effective_run_timeout:.1f}s."
             timed_out = store.update_run_status(
                 run_id, "timeout", finished_at=utc_now(), totals=totals, error_message=msg
@@ -620,7 +732,13 @@ def create_app(
             await bus.publish(run_id, "done", {"status": "timeout", "totals": totals, "error": msg})
         except StepBudgetExceededError as exc:
             steps = store.list_steps(run_id)
-            totals = {"steps": len(steps), "errors": sum(1 for s in steps if s.outcome == "error")}
+            totals = _build_run_totals(
+                steps,
+                prior_totals,
+                human_approval_wait_ms=gate.human_approval_wait_ms,
+                segment_wall_ms=int((time.perf_counter() - seg_started) * 1000),
+                is_continuation=resume_existing_approvals,
+            )
             failed = store.update_run_status(
                 run_id, "budget_exhausted", finished_at=utc_now(), totals=totals, error_message=str(exc)
             )
@@ -630,12 +748,13 @@ def create_app(
         except Exception as exc:
             # Explicit lifecycle rule: a failed run, timeout, challenge or crash NEVER deletes stored session state.
             steps = store.list_steps(run_id)
-            totals = {
-                "steps": len(steps),
-                "tool_calls": len(steps),
-                "errors": sum(1 for s in steps if s.outcome == "error"),
-                "latency_ms": sum(s.latency_ms for s in steps),
-            }
+            totals = _build_run_totals(
+                steps,
+                prior_totals,
+                human_approval_wait_ms=gate.human_approval_wait_ms,
+                segment_wall_ms=int((time.perf_counter() - seg_started) * 1000),
+                is_continuation=resume_existing_approvals,
+            )
             failed = store.update_run_status(
                 run_id, "failed", finished_at=utc_now(), totals=totals, error_message=str(exc)
             )
@@ -730,10 +849,8 @@ def create_app(
                 )
             )
             question = _format_platform_question(_list_connected_platforms())
-            run_messages[run.id] = [
-                {"role": "user", "text": run.objective, "timestamp": run.started_at.isoformat()},
-                {"role": "assistant", "text": question, "timestamp": now.isoformat()},
-            ]
+            _record_message(run.id, "user", run.objective, run.started_at)
+            _record_message(run.id, "assistant", question, now)
             run_approval_tokens[run.id] = secrets.token_urlsafe(24)
             resp_payload = run.model_dump(mode="json")
             resp_payload["approval_token"] = run_approval_tokens[run.id]
@@ -761,9 +878,7 @@ def create_app(
                 status="pending",
             )
         )
-        run_messages[run.id] = [
-            {"role": "user", "text": run.objective, "timestamp": run.started_at.isoformat()}
-        ]
+        _record_message(run.id, "user", run.objective, run.started_at)
 
         run_approval_tokens[run.id] = secrets.token_urlsafe(24)
         task = asyncio.create_task(
@@ -798,11 +913,10 @@ def create_app(
         agent = _resolve_agent(run.framework, demo_url)
 
         follow_text = payload.message.strip()
+        prior_messages = list(_get_run_messages(run))
         if run.id not in run_messages:
-            run_messages[run.id] = _get_run_messages(run)
-        prior_messages = list(run_messages[run.id])
-        user_msg = {"role": "user", "text": follow_text, "timestamp": utc_now().isoformat()}
-        run_messages[run.id].append(user_msg)
+            run_messages[run.id] = list(prior_messages)
+        _record_message(run.id, "user", follow_text)
 
         target_platform = run.platform or _resolve_target_platform(follow_text)
         needs_platform_prompt = (
@@ -814,9 +928,7 @@ def create_app(
         )
         if needs_platform_prompt:
             question = _format_platform_question(_list_connected_platforms())
-            run_messages[run.id].append(
-                {"role": "assistant", "text": question, "timestamp": utc_now().isoformat()}
-            )
+            _record_message(run.id, "assistant", question)
             if run.id not in run_approval_tokens:
                 run_approval_tokens[run.id] = secrets.token_urlsafe(24)
             resp_payload = run.model_dump(mode="json")

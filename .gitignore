@@ -23,6 +23,8 @@ frontend/dist/
 scripts/*_verify*.png
 *.png
 bench/records.jsonl
+bench/records_*.jsonl
+bench/~$*.xlsx
 bench/recordings/live_*.json
 
 # OS / Editor

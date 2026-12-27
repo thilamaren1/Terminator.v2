@@ -113,3 +113,13 @@ class ResultRecord(BaseModel):
     evidence: str | None = None
     verified_by: Literal["verifier", "approval_gate", "replay"] = "verifier"
     verified_at: datetime = Field(default_factory=utc_now)
+
+
+class RunMessageRecord(BaseModel):
+    """Persisted conversation bubble (user / assistant / error / system) for a run."""
+
+    id: str = Field(default_factory=new_id)
+    run_id: str
+    role: Literal["user", "assistant", "error", "system"]
+    text: str
+    created_at: datetime = Field(default_factory=utc_now)

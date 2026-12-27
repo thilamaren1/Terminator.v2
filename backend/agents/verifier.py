@@ -27,26 +27,87 @@ _NOT_FOUND_MARKERS = (
     "this post was deleted",
     "this post doesn’t exist",
     "this post doesn't exist",
+    "hmm...this page doesn’t exist",
+    "hmm...this page doesn't exist",
+    "you’re unable to view this post",
+    "you're unable to view this post",
     "content isn't available",
     "sorry, this page isn't available",
+    "the link you followed may be broken",
+    "page may have been removed",
     "sorry, this post was deleted",
     "404",
 )
 
 _PROFILE_CHECK_JS = r"""
 () => {
+  // 1. Synthetic fixture markers (preferred when present).
   const countEl = document.querySelector('[data-post-count]');
-  let statedCount = null;
   if (countEl) {
+    let statedCount = null;
     const raw = countEl.getAttribute('data-post-count');
     const n = Number(raw);
     if (Number.isInteger(n) && n >= 0) statedCount = n;
+    const anchorEls = Array.from(document.querySelectorAll('a[data-post-anchor][href]'));
+    const anchors = anchorEls.map((a) => a.href);
+    return { statedCount, anchors, anchorCount: anchors.length, source: 'fixture' };
   }
-  const anchorEls = Array.from(document.querySelectorAll('a[data-post-anchor][href]'));
-  const anchors = anchorEls.map((a) => a.href);
-  return { statedCount, anchors, anchorCount: anchors.length };
+
+  const host = (location.hostname || '').toLowerCase().replace(/^www\./, '');
+  const parseCount = (txt) => {
+    const m = String(txt || '').match(/\b([\d,]+)\s+posts?\b/i);
+    if (!m) return null;
+    const n = Number(m[1].replace(/,/g, ''));
+    return Number.isInteger(n) && n >= 0 ? n : null;
+  };
+
+  // 2. X profile stated count + rendered status anchors (read-only).
+  if (host === 'x.com' || host === 'twitter.com' || host === 'mobile.twitter.com') {
+    const header = document.querySelector('[data-testid="primaryColumn"]');
+    const statedCount = header ? parseCount(header.innerText.slice(0, 600)) : null;
+    const anchors = Array.from(
+      new Set(
+        Array.from(document.querySelectorAll('article a[href*="/status/"]'))
+          .map((a) => a.href.split('?')[0].replace(/\/(photo|video|analytics).*$/i, ''))
+      )
+    );
+    return { statedCount, anchors, anchorCount: anchors.length, source: 'x_dom' };
+  }
+
+  // 3. Instagram profile stated count + rendered post/reel anchors (read-only).
+  if (host === 'instagram.com') {
+    const header = document.querySelector('header');
+    const statedCount = header ? parseCount(header.innerText) : null;
+    const anchors = Array.from(
+      new Set(
+        Array.from(document.querySelectorAll('main a[href*="/p/"], main a[href*="/reel/"], main a[href*="/tv/"]'))
+          .map((a) => a.href.split('?')[0])
+      )
+    );
+    return { statedCount, anchors, anchorCount: anchors.length, source: 'instagram_dom' };
+  }
+
+  return { statedCount: null, anchors: [], anchorCount: 0, source: 'none' };
 }
 """
+
+
+def _derive_profile_url(target_url: str) -> str | None:
+    """Safely derive a profile URL when the owner username is explicit in the permalink."""
+    parsed = urlparse(target_url)
+    if parsed.scheme not in ("http", "https"):
+        return None
+    host = parsed.netloc.lower().removeprefix("www.")
+    parts = [p for p in parsed.path.split("/") if p]
+    if host in ("x.com", "twitter.com", "mobile.twitter.com") and len(parts) >= 3 and parts[1] == "status":
+        user = parts[0]
+        if user.lower() not in ("i", "home", "explore", "search"):
+            return f"https://x.com/{user}"
+    if host == "instagram.com" and len(parts) >= 3 and parts[1] in ("p", "reel", "tv"):
+        user = parts[0]
+        if user.lower() not in ("p", "reel", "reels", "tv", "explore", "accounts"):
+            return f"https://www.instagram.com/{user}/"
+    return None
 
 
 def _is_non_item_profile_url(target_url: str, profile_url: str | None) -> bool:
@@ -89,6 +150,15 @@ async def _verify_single_target(
 
     status = resp.status if resp is not None else None
     final_url = page.url
+    parsed_target = urlparse(target_url)
+    if status == 200 and parsed_target.scheme in ("http", "https"):
+        # Client-side SPAs (Instagram, X) often return HTTP 200 shells before rendering
+        # "Sorry, this page isn't available" / "Hmm...this page doesn't exist".
+        try:
+            await page.wait_for_timeout(2000)
+        except Exception:
+            pass
+        final_url = page.url
     redirected_away = final_url.rstrip("/") != target_url.rstrip("/")
     body_text = (await page.evaluate("() => (document.body ? document.body.innerText : '')") or "").lower()
     has_not_found = (status == 404) or any(m in body_text for m in _NOT_FOUND_MARKERS)
@@ -100,14 +170,18 @@ async def _verify_single_target(
         )
 
     # Permalink appears gone — now apply the strict v1 profile proof rule.
-    if not profile_url:
+    effective_profile_url = profile_url or _derive_profile_url(target_url)
+    if not effective_profile_url:
         return (
             "unknown",
             f"Permalink gone (status={status}, final_url={final_url}) but no profile_url was provided to verify post count.",
         )
 
     try:
-        await page.goto(profile_url, wait_until="domcontentloaded", timeout=15000)
+        await page.goto(effective_profile_url, wait_until="domcontentloaded", timeout=15000)
+        parsed_prof = urlparse(effective_profile_url)
+        if parsed_prof.scheme in ("http", "https"):
+            await page.wait_for_timeout(1500)
         profile_info = await page.evaluate(_PROFILE_CHECK_JS)
     except Exception as exc:
         return "unknown", f"Permalink gone, but profile check failed: {exc}"
@@ -115,27 +189,30 @@ async def _verify_single_target(
     stated = profile_info.get("statedCount")
     anchors = profile_info.get("anchors") or []
     anchor_count = int(profile_info.get("anchorCount") or 0)
+    source = profile_info.get("source") or "none"
 
     if stated is None:
         return (
             "unknown",
-            "Profile stated post count is unreadable (no [data-post-count] fixture marker; "
-            "no real-platform verifier adapter implemented yet); cannot prove absence.",
+            f"Profile stated post count is unreadable (no [data-post-count] fixture marker; source={source}); cannot prove absence.",
         )
     if stated == 0:
-        return "unknown", "Profile stated post count is zero; cannot prove absence."
+        return "unknown", f"Profile stated post count is zero (source={source}); cannot prove absence."
     if anchor_count != stated:
         return (
             "unknown",
-            f"Partial profile grid: stated count={stated}, rendered anchors={anchor_count}.",
+            f"Partial profile grid (source={source}): stated count={stated}, rendered anchors={anchor_count}.",
         )
-    if any(target_url.rstrip("/") == a.rstrip("/") for a in anchors):
-        return "still_visible", f"Target URL still present among {anchor_count} rendered profile anchors."
+    from backend.tools.gating import canonicalize_item_url
+
+    target_canon = canonicalize_item_url(target_url)
+    if any(canonicalize_item_url(a) == target_canon for a in anchors):
+        return "still_visible", f"Target URL still present among {anchor_count} rendered profile anchors ({source})."
 
     return (
         "removed",
         f"Permalink gone (status={status}, final_url={final_url}); profile stated count={stated} "
-        f"equals rendered anchors={anchor_count}; target absent from all anchors.",
+        f"equals rendered anchors={anchor_count} (source={source}); target absent from all anchors.",
     )
 
 

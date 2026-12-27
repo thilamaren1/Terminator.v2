@@ -13,6 +13,7 @@ from backend.db.models import (
     ApprovalDecision,
     ApprovalRecord,
     ResultRecord,
+    RunMessageRecord,
     RunRecord,
     RunStatus,
     RunStepRecord,
@@ -127,6 +128,12 @@ class RunRepository(ABC):
     @abstractmethod
     def list_results(self, run_id: str) -> list[ResultRecord]: ...
 
+    def append_message(self, message: RunMessageRecord) -> RunMessageRecord:
+        return message
+
+    def list_messages(self, run_id: str) -> list[RunMessageRecord]:
+        return []
+
 
 class MemoryRunRepository(RunRepository):
     """In-memory repository strictly for automated tests and pre-Supabase local demos.
@@ -145,6 +152,7 @@ class MemoryRunRepository(RunRepository):
         self._steps: dict[str, list[RunStepRecord]] = {}
         self._approvals: dict[str, ApprovalRecord] = {}
         self._results: dict[str, list[ResultRecord]] = {}
+        self._messages: dict[str, list[RunMessageRecord]] = {}
 
     def list_accounts(self) -> list[AccountRecord]:
         return sorted(self._accounts.values(), key=lambda a: a.platform)
@@ -371,6 +379,17 @@ class MemoryRunRepository(RunRepository):
 
     def list_results(self, run_id: str) -> list[ResultRecord]:
         return [r.model_copy(deep=True) for r in self._results.get(run_id, [])]
+
+    def append_message(self, message: RunMessageRecord) -> RunMessageRecord:
+        if message.run_id not in self._runs:
+            raise KeyError(f"Unknown run_id: {message.run_id}")
+        copy = message.model_copy(deep=True)
+        self._messages.setdefault(message.run_id, []).append(copy)
+        return copy.model_copy(deep=True)
+
+    def list_messages(self, run_id: str) -> list[RunMessageRecord]:
+        msgs = sorted(self._messages.get(run_id, []), key=lambda m: m.created_at)
+        return [m.model_copy(deep=True) for m in msgs]
 
 
 class SupabaseRepository(RunRepository):
@@ -673,6 +692,31 @@ class SupabaseRepository(RunRepository):
             .execute()
         )
         return [ResultRecord.model_validate(row) for row in (res.data or [])]
+
+    def append_message(self, message: RunMessageRecord) -> RunMessageRecord:
+        try:
+            res = (
+                self._client.table("run_messages")
+                .insert(message.model_dump(mode="json"))
+                .execute()
+            )
+            return RunMessageRecord.model_validate(res.data[0])
+        except Exception:
+            # Graceful fallback if migration 0008_run_messages.sql has not been applied yet.
+            return message
+
+    def list_messages(self, run_id: str) -> list[RunMessageRecord]:
+        try:
+            res = (
+                self._client.table("run_messages")
+                .select("*")
+                .eq("run_id", run_id)
+                .order("created_at")
+                .execute()
+            )
+            return [RunMessageRecord.model_validate(row) for row in (res.data or [])]
+        except Exception:
+            return []
 
 
 def create_repository_from_env() -> RunRepository:

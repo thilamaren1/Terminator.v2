@@ -498,6 +498,7 @@ async def main() -> None:
     parser.add_argument("--repeats", type=int, default=3)
     parser.add_argument("--step-budget", type=int, default=20)
     parser.add_argument("--records-path", type=Path, default=DEFAULT_RECORDS_PATH)
+    parser.add_argument("--pause-seconds", type=float, default=0.0, help="Cooldown between LLM cases to avoid free-tier 429 limits.")
     parser.add_argument("--reset", action="store_true", help="Clear existing records before running.")
     args = parser.parse_args()
 
@@ -513,6 +514,7 @@ async def main() -> None:
     cases = _load_cases()
 
     # Strictly sequential, NEVER parallel, fixed case order.
+    did_llm_call = False
     for arm in args.arms:
         print(f"\n=== ARM: {arm} ({args.mode}) ===")
         for case in cases:
@@ -521,10 +523,15 @@ async def main() -> None:
                 if key in done_keys:
                     print(f"  [{arm}] {case['case_id']} r{rep}: already recorded (idempotent skip)")
                     continue
+                if arm != "baseline" and did_llm_call and args.pause_seconds > 0:
+                    print(f"  [cooldown] waiting {args.pause_seconds:.0f}s before next LLM case...")
+                    await asyncio.sleep(args.pause_seconds)
                 if args.mode == "live":
                     await run_single_live(arm, case, rep, args.step_budget, args.records_path)
                 else:
                     await run_single_replay(arm, case, rep, args.step_budget, args.records_path)
+                if arm != "baseline":
+                    did_llm_call = True
 
 
 if __name__ == "__main__":

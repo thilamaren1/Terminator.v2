@@ -7,6 +7,7 @@ exists to mint, approve, extend, or reuse an approval.
 from __future__ import annotations
 
 import asyncio
+import time
 from datetime import timedelta
 
 from backend.agents.events import RunEventBus
@@ -47,6 +48,12 @@ class LiveApprovalGate(ApprovalGate):
         self._verification_evidence: dict[str, str] = {}
         self._granted_count: int = 0
         self._reserved_by_url: set[str] = set()
+        self._human_wait_ms: int = 0
+
+    @property
+    def human_approval_wait_ms(self) -> int:
+        """Total milliseconds spent waiting on human approval decisions in this gate."""
+        return self._human_wait_ms
 
     @property
     def granted_count(self) -> int:
@@ -218,6 +225,7 @@ class LiveApprovalGate(ApprovalGate):
         await self._event_bus.publish(self._run_id, "run_status", running_state.model_dump(mode="json"))
         await self._event_bus.publish(self._run_id, "approval_requested", approval.model_dump(mode="json"))
 
+        wait_started = time.perf_counter()
         try:
             decision = await asyncio.wait_for(future, timeout=self._ttl_seconds)
         except asyncio.TimeoutError:
@@ -245,6 +253,7 @@ class LiveApprovalGate(ApprovalGate):
                     message="approval expired before the user responded",
                 )
         finally:
+            self._human_wait_ms += int((time.perf_counter() - wait_started) * 1000)
             self._waiters.pop(approval.id, None)
 
         resumed = self._repo.update_run_status(self._run_id, "running")
